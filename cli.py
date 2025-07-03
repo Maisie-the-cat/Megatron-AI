@@ -29,6 +29,9 @@ from rich.tree import Tree
 from rich.console import Group
 from rich.markdown import Markdown
 from rich.padding import Padding
+from rich.prompt import Prompt
+from rich import markup
+
 
 # Decepticon imports
 from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
@@ -46,7 +49,8 @@ from src.utils.llm.config_manager import (
 )
 from src.utils.message import (
     extract_message_content,
-    get_message_type,
+    extract_tool_calls,
+    parse_tool_call,
     get_agent_name,
     parse_tool_name
 )
@@ -59,6 +63,8 @@ from src.utils.memory import (
 )
 # 로깅 시스템 사용 - 재현에 필요한 정보만
 from src.utils.logging.logger import get_logger
+# 리팩토링된 에이전트 관리자
+from src.utils.agents import AgentManager
 
 
 from dotenv import load_dotenv
@@ -127,30 +133,7 @@ class DecepticonCLI:
         except FileNotFoundError:
             self.agents_config = {}
     
-    def get_agent_color_cli(self, agent_name):
-        """CLI에서 에이전트별 색상 반환"""
-        if isinstance(agent_name, str):
-            agent_name = agent_name.lower()
-            if "planner" in agent_name:
-                return "cyan"
-            elif "reconnaissance" in agent_name:
-                return "magenta"
-            elif "initial_access" in agent_name:
-                return "yellow"
-            elif "execution" in agent_name:
-                return "red"
-            elif "persistence" in agent_name:
-                return "bright_magenta"
-            elif "privilege_escalation" in agent_name:
-                return "bright_red"
-            elif "defense_evasion" in agent_name:
-                return "bright_cyan"
-            elif "summary" in agent_name:
-                return "bright_yellow"
-            elif "tool" in agent_name:
-                return "green"
-        return "blue"  # 기본 색상
-    
+
     def display_banner(self):
         """Decepticon 배너 표시"""
         banner_text = """
@@ -758,42 +741,15 @@ class DecepticonCLI:
         
         return True
             
-    # def get_user_input_box(self):
-    #     """Claude Code 스타일의 미니멀한 입력 상자 표시"""
-    #     # 간단한 검은색 입력 상자
-    #     input_box = Panel(
-    #         "",
-    #         box=box.HEAVY,
-    #         border_style="#444444",
-    #         height=3,
-    #         expand=True,
-    #         style="white on #1e1e1e"
-    #     )
-    #     
-    #     self.console.print("\n")
-    #     self.console.print(input_box)
-    #     
-    #     try:
-    #         # 커서를 입력 상자 안으로 이동
-    #         print("\033[2A", end="", flush=True)  # 2줄 올리기
-    #         print("\033[3C", end="", flush=True)  # 3칸 오른쪽으로
-    #         
-    #         user_input = input("")
-    #         
-    #         return user_input.strip()
-    #         
-    #     except (EOFError, KeyboardInterrupt):
-    #         print("\n")
-    #         return None
     
     def get_user_input_box(self):
-        """Rich Prompt.ask를 사용한 기본 입력 - 패널 대신 깔끔한 프롬프트"""
-        from rich.prompt import Prompt
+        """Rich Prompt.ask를 사용한 기본 입력"""
+        
         
         try:
             # Rich의 기본 Prompt.ask 사용 - 깔끔한 스타일
             user_input = Prompt.ask(
-                "\n[bold blue]Decepticon > [/bold blue]",  # 간단한 화살표 프롬프트
+                "\n[bold blue]Decepticon > [/bold blue]",  
                 console=self.console,
                 show_default=False
             )
@@ -886,9 +842,7 @@ class DecepticonCLI:
         # Swarm이 아직 생성되지 않았는지 확인
         if not self.swarm:
             error_panel = Panel(
-                f"[bold red]❌ Swarm not initialized[/bold red]\n\n"
-                f"[yellow]에이전트가 아직 초기화되지 않았습니다.[/yellow]\n"
-                f"[dim]세션을 다시 시작해주세요.[/dim]",
+                f"[bold red]❌ Swarm not initialized[/bold red]\n\n",
                 box=box.ROUNDED,
                 border_style="red",
                 title="[bold red]⚠️ Initialization Error[/bold red]"
@@ -899,7 +853,7 @@ class DecepticonCLI:
         self.conversation_history.append(("user", user_input))
         
         # 로깅 - 사용자 입력만 기록
-        workflow_start_time = time.time()
+        # workflow_start_time = time.time()
         self.logger.log_user_input(user_input)
         
         # 메시지 ID 추적 초기화 (새로운 워크플로우 시작)
@@ -934,37 +888,38 @@ class DecepticonCLI:
                         # 에이전트 이름 결정
                         agent_name = get_agent_name(namespace)
             
-                        
                         # 메시지 처리
                         if "messages" in value and value["messages"]:
                             messages = value["messages"]
                             if messages:
                                 latest_message = messages[-1]
-                                should_display, message_type = self.should_display_message(latest_message, agent_name, step_count)
+                                should_display, message_type = self.should_display_message(
+                                    latest_message, agent_name, step_count
+                                )
                                 
                                 if should_display:
                                     progress.stop()
 
                                     if message_type == "ai":
-                                        content = extract_message_content(latest_message)
+                                        # AI message content 안전 추출
+                                        original_content = extract_message_content(latest_message, escape_markup=False)
                                         
                                         # Tool calls 정보 추출
-                                        from src.utils.message import extract_tool_calls
                                         tool_calls = extract_tool_calls(latest_message)
                                         
-                                        # 로깅 - 에이전트 응답 (tool_calls 정보 포함)
+                                        # 로깅 - 에이전트 응답 (원본 데이터 사용)
                                         self.logger.log_agent_response(
                                             agent_name=agent_name,
-                                            content=content,
+                                            content=original_content,
                                             tool_calls=tool_calls if tool_calls else None
                                         )
 
                                         try:
                                             # 에이전트별 색상 설정
-                                            agent_color = self.get_agent_color_cli(agent_name)
+                                            agent_color = AgentManager.get_cli_color(agent_name)
                                             
-                                            # Content 마크다운 형식으로 변환
-                                            content_markdown = Markdown(content)
+                                            # Markdown에서 escape 처리 - 원본 content 사용
+                                            content_markdown = Markdown(original_content)
                                             
                                             # Tool calls가 있으면 추가 정보 표시
                                             if tool_calls:
@@ -975,7 +930,7 @@ class DecepticonCLI:
                                                     tool_args = tool_call.get('args', {})
                                                     
                                                     # parse_tool_call 함수로 깔끔한 메시지 생성
-                                                    from src.utils.message import parse_tool_call
+                                                    
                                                     tool_call_message = parse_tool_call(tool_call)
                                                     
                                                     tool_call_info.append(f"[bold cyan]{tool_call_message}[/bold cyan]")
@@ -1021,22 +976,24 @@ class DecepticonCLI:
                                         agent_responses[agent_name].append(content)
 
                                     elif message_type == "tool":
-                                        content = extract_message_content(latest_message)
+                                        # Tool message content 안전 추출 (escape 활성화)
+                                        content = extract_message_content(latest_message, escape_markup=True)
                                         tool_name = getattr(latest_message, 'name', 'Unknown Tool')
                                         tool_display_name = parse_tool_name(tool_name)
                                         
-                                        # 로깅 - 도구 출력
+                                        # 로깅 - 도구 출력 (원본 데이터 사용)
+                                        original_content = extract_message_content(latest_message, escape_markup=False)
                                         self.logger.log_tool_output(
                                             tool_name=tool_name,
-                                            output=content
+                                            output=original_content
                                         )
 
+                                        # 도구는 녹색으로 고정
+                                        tool_color = "green"
+                                        
                                         try:
-                                            # 도구는 녹색으로 고정
-                                            tool_color = "green"
-                                            
                                             tool_panel = Panel(
-                                                content,
+                                                content,  # 이미 escape된 컨텐트
                                                 box=box.ROUNDED,
                                                 border_style=tool_color,
                                                 title=f"[bold {tool_color}]{tool_display_name}[/bold {tool_color}]"
@@ -1044,7 +1001,9 @@ class DecepticonCLI:
                                             self.console.print(tool_panel)
                                         except Exception as panel_error:
                                             # Panel 출력 실패 시 기본 출력
-                                            self.console.print(f"[{tool_display_name}]: {content}")
+                                            fallback_output = f"[{tool_display_name}]: {content}"
+                                            self.console.print(fallback_output)
+                                        
 
                                 # 진행 상황 재시작
                                 progress.start()
@@ -1248,7 +1207,6 @@ if __name__ == "__main__":
     except Exception as e:
         try:
             # 안전한 에러 출력
-            from rich import markup
             error_msg = markup.escape(str(e))
             console.print(f"[bold red]❌ Critical Error: {error_msg}[/bold red]")
         except:
