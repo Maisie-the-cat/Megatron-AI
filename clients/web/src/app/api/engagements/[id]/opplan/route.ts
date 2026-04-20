@@ -26,18 +26,15 @@ export async function GET(
   }
 
   // Try to read opplan from workspace
-  if (engagement.workspacePath) {
-    const opplanPath = path.join(
-      engagement.workspacePath,
-      "plan",
-      "opplan.json"
-    );
-    try {
-      const content = await fs.readFile(opplanPath, "utf-8");
-      return NextResponse.json(JSON.parse(content));
-    } catch {
-      // File not found or invalid — return empty
-    }
+  const WORKSPACE = process.env.WORKSPACE_PATH ?? path.join(process.env.HOME ?? "", ".decepticon", "workspace");
+  const wsPath = path.join(WORKSPACE, engagement.name);
+  const opplanPath = path.join(wsPath, "plan", "opplan.json");
+
+  try {
+    const content = await fs.readFile(opplanPath, "utf-8");
+    return NextResponse.json(JSON.parse(content));
+  } catch {
+    // File not found or invalid — return empty
   }
 
   return NextResponse.json({ objectives: [] });
